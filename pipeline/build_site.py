@@ -466,19 +466,24 @@ PROPERTY_COLUMNS = ("pin", "town", "address", "unit", "kind", "lat", "lon", "tax
 
 
 def write_postgres(db, out, meta):
-    """Replace site.properties and site.meta in one transaction, so the site never sees a half-built table.
+    """Bring site.properties and site.meta up to date in one transaction, so the site never sees a
+    half-built table. Returns (rows written, rows removed).
 
-    The new rows go into a fresh table that then replaces the old one (drop + rename), rather than
-    DELETE + INSERT into the same table. A DELETE frees no disk: the old rows stay as dead space the
-    file never gives back, and a failed run leaves its half-written rows behind too. With a daily
-    rebuild that grew site.properties to about 3x its data and filled the 1 GB Neon Free plan. Dropping
-    the old table returns its space at once, so the table always holds exactly one clean copy."""
+    Only rows that differ from what the table holds are written; the rest are left alone. Most
+    properties don't change from one day to the next, and Postgres keeps the old copy of every row it
+    rewrites until vacuum, so rewriting the whole table (DELETE + INSERT, or building a second copy and
+    swapping it in) needs room for two copies: about 170 MB more than the data, which no longer fit
+    under the Neon Free plan's 1 GB. A day's changes need a few MB, and vacuum lets later writes reuse
+    the space of the rows they replace."""
     # serialize first, so the transaction below never sits idle while Python works
     rows = []
     for r in out.values():
         s = summary_row(r)
         rows.append((s[0], meta["town"], *s[1:], json.dumps(r, separators=(",", ":"))))
     S, cols = SITE_SCHEMA, ", ".join(PROPERTY_COLUMNS)
+    setters = ", ".join(f"{c} = excluded.{c}" for c in PROPERTY_COLUMNS[1:])
+    old_row = ", ".join(f"{S}.properties.{c}" for c in PROPERTY_COLUMNS[1:])
+    new_row = ", ".join(f"excluded.{c}" for c in PROPERTY_COLUMNS[1:])
     db.execute(f"CREATE SCHEMA IF NOT EXISTS {S}")
     db.execute(f"CREATE TABLE IF NOT EXISTS {S}.meta (key TEXT PRIMARY KEY, value JSONB)")
     for role in ("anon", "authenticated"):
@@ -490,37 +495,27 @@ def write_postgres(db, out, meta):
     trgm = db.execute("""SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
                          WHERE e.extname = 'pg_trgm'""").fetchone()[0]
 
-    db.execute(f"DROP TABLE IF EXISTS {S}.properties_new")   # left by a run that died before committing
+    db.execute(f"DROP TABLE IF EXISTS {S}.properties_new")   # left by an earlier version's failed run
     # toast_tuple_target: compress each row's JSON once it passes 512 bytes, not the default ~2 KB
-    db.execute(f"""CREATE TABLE {S}.properties_new (
-        pin TEXT, town TEXT, address TEXT, unit TEXT, kind TEXT, lat DOUBLE PRECISION, lon DOUBLE PRECISION,
-        tax DOUBLE PRECISION, change DOUBLE PRECISION, appeal TEXT, change_q4 DOUBLE PRECISION,
-        change_5y DOUBLE PRECISION, abatement SMALLINT, data JSONB) WITH (toast_tuple_target = 512)""")
-    old = db.execute("SELECT to_regclass(?)", (f"{S}.properties",)).fetchone()[0] is not None
-    if old:   # keep the other towns' rows
-        db.execute(f"INSERT INTO {S}.properties_new ({cols}) SELECT {cols} FROM {S}.properties WHERE town <> ?",
-                   (meta["town"],))
-    db.executemany(f"INSERT INTO {S}.properties_new ({cols}) VALUES ({', '.join('?' * len(PROPERTY_COLUMNS))})", rows)
-    # indexes after the load: faster, and built compact
-    db.execute(f"ALTER TABLE {S}.properties_new ADD CONSTRAINT properties_new_pkey PRIMARY KEY (pin)")
-    db.execute(f'CREATE INDEX properties_new_address_trgm ON {S}.properties_new USING gin (address "{trgm}".gin_trgm_ops)')
-    if old:
-        # the new table gets the old one's grants (the website's read-only role)
-        # (grantee 0 is PUBLIC; regrole::text quotes names that need it)
-        grants = db.execute("""SELECT DISTINCT a.grantee::regrole::text
-                               FROM pg_class c, aclexplode(c.relacl) a
-                               WHERE c.oid = to_regclass(?) AND a.privilege_type = 'SELECT'
-                                 AND a.grantee <> 0 AND a.grantee <> c.relowner""", (f"{S}.properties",)).fetchall()
-        for (grantee,) in grants:
-            db.execute(f"GRANT SELECT ON {S}.properties_new TO {grantee}")
-        db.execute(f"DROP TABLE {S}.properties")
-    db.execute(f"ALTER TABLE {S}.properties_new RENAME TO properties")
-    db.execute(f"ALTER INDEX {S}.properties_new_pkey RENAME TO properties_pkey")
-    db.execute(f"ALTER INDEX {S}.properties_new_address_trgm RENAME TO properties_address_trgm")
+    db.execute(f"""CREATE TABLE IF NOT EXISTS {S}.properties (
+        pin TEXT PRIMARY KEY, town TEXT, address TEXT, unit TEXT, kind TEXT, lat DOUBLE PRECISION,
+        lon DOUBLE PRECISION, tax DOUBLE PRECISION, change DOUBLE PRECISION, appeal TEXT,
+        change_q4 DOUBLE PRECISION, change_5y DOUBLE PRECISION, abatement SMALLINT, data JSONB)
+        WITH (toast_tuple_target = 512)""")
+    db.execute(f"CREATE INDEX IF NOT EXISTS properties_address_trgm ON {S}.properties "
+               f'USING gin (address "{trgm}".gin_trgm_ops)')
+    # an unchanged row matches the WHERE as false: no new row version, no space used (jsonb compares by value)
+    written = db.executemany(
+        f"""INSERT INTO {S}.properties ({cols}) VALUES ({', '.join('?' * len(PROPERTY_COLUMNS))})
+            ON CONFLICT (pin) DO UPDATE SET {setters}
+            WHERE ({old_row}) IS DISTINCT FROM ({new_row})""", rows).rowcount
+    removed = db.execute(f"DELETE FROM {S}.properties WHERE town = ? AND NOT (pin = ANY(?))",
+                         (meta["town"], [r[0] for r in rows])).rowcount
     db.execute(f"""INSERT INTO {S}.meta VALUES (?, ?)
                    ON CONFLICT (key) DO UPDATE SET value = excluded.value""",
                (meta["county_district"], json.dumps(meta)))
     db.commit()
+    return written, removed
 
 
 def main(argv=None):
@@ -538,7 +533,8 @@ def main(argv=None):
         elif db.dialect == "postgres":
             # a fresh connection to write: the build above holds the first one idle for minutes, and
             # Neon suspends an idle database (closing its connections) after about 5 minutes
-            write_postgres(connect(args.db), out, meta)
+            written, removed = write_postgres(connect(args.db), out, meta)
+            print(f"{meta['town']}: {written:,} properties new or changed, {removed:,} removed")
         else:
             sys.exit("--json-out is required with a SQLite store")
         scored = defaultdict(int)
