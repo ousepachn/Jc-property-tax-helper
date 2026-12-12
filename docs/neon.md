@@ -102,10 +102,16 @@ The Free plan allows 1 GB of Postgres per project; past it, writes are blocked (
 
 | What | Size | Notes |
 |---|---|---|
-| `site` (Jersey City) | 108 MB | rebuilt daily into a fresh table that replaces the old one, so it holds one copy; needs room for a second copy while the build runs |
+| `site` (Jersey City) | 166 MB (Dec 2026) | rebuilt daily, writing only the properties that changed. A change to the build that alters every property rewrites the whole table and needs that much free room again |
 | `neon_auth` | under 1 MB | grows with owner accounts |
 | `portal` | under 517 MB | Supabase's figure includes dead space from the slimmed bills table; the copy rewrites it compactly. The copy job prints the real number |
 | **Expected total** | **about 650–750 MB** | 250+ MB of headroom; bills grow roughly a few % per year |
+
+Every job writes only the rows that changed (`store.upsert_changed`, and the site build's own upsert).
+Don't delete and re-insert a whole table: Postgres keeps every rewritten row's old copy until vacuum,
+which never shrinks the file, and a run that fails partway leaves its new rows behind too. That filled
+the database twice in Nov–Dec 2026. To give file space back, the owner runs `VACUUM FULL <table>`,
+which needs free room equal to the table's live size.
 
 If it gets close (the copy job warns over 850 MB), trim in this order:
 

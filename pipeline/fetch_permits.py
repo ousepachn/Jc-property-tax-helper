@@ -29,9 +29,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from portals.energov import EnerGov  # noqa: E402
-from store import connect, lock_down  # noqa: E402
+from store import connect, lock_down, upsert_changed  # noqa: E402
 
 CD = "0906"     # the EnerGov portal is Jersey City's
+# Permits issued (or, never issued, applied for) before this year aren't kept: the site doesn't show
+# them, and they were half the table (about 150,000 permits, 48 MB)
+SINCE_YEAR = 2015
+SINCE = f"{SINCE_YEAR}-01-01"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS permits (
   county_district TEXT, permit_no TEXT, case_id TEXT, pin TEXT, lot TEXT, address TEXT, case_type TEXT,
@@ -120,20 +124,31 @@ def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def kept(r):
+    when = r["issue_date"] or r["apply_date"]
+    return not when or when >= SINCE
+
+
 def upsert(db, rows, fetched_at):
+    """Store the permits from SINCE on; a stored permit is rewritten only when something but its fetch time
+    changed (Postgres keeps every rewritten row's old copy until vacuum). Returns how many were stored."""
     recs = []
-    for r in rows:
+    for r in filter(kept, rows):
         pin = normalize_pin(r["pin"])
-        recs.append((CD, r["permit_no"], r["case_id"], pin, lot_of(pin), r["address"], r["case_type"], r["work_class"],
-                     category(r["case_type"], r["work_class"]), r["status"], r["apply_date"], r["issue_date"],
-                     r["final_date"], r["expire_date"], r["description"], fetched_at))
-    if not recs:
-        return 0
-    cols = ", ".join(COLUMNS)
-    updates = ", ".join(f"{c} = excluded.{c}" for c in COLUMNS[2:])
-    db.executemany(f"""INSERT INTO permits ({cols}) VALUES ({', '.join('?' * len(COLUMNS))})
-                       ON CONFLICT (county_district, permit_no) DO UPDATE SET {updates}""", recs)
+        recs.append(dict(zip(COLUMNS, (CD, r["permit_no"], r["case_id"], pin, lot_of(pin), r["address"], r["case_type"],
+                                       r["work_class"], category(r["case_type"], r["work_class"]), r["status"],
+                                       r["apply_date"], r["issue_date"], r["final_date"], r["expire_date"],
+                                       r["description"], fetched_at))))
+    upsert_changed(db, "permits", ("county_district", "permit_no"), recs, ignore=("fetched_at",))
     return len(recs)
+
+
+def drop_old(db):
+    """Delete stored permits from before SINCE (kept by earlier versions). Returns how many."""
+    n = db.execute("DELETE FROM permits WHERE county_district = ? AND COALESCE(issue_date, apply_date) < ?",
+                   (CD, SINCE)).rowcount
+    db.commit()
+    return n
 
 
 def recent(db, portal, days, today=None):
@@ -222,6 +237,8 @@ def main(argv=None):
         return
     from portals.http import PoliteSession
     portal = EnerGov(PoliteSession(min_interval=args.interval, timeout=120))
+    if (old := drop_old(db)):
+        print(f"removed {old:,} permits from before {SINCE_YEAR}")
     if args.command == "recent":
         print(f"recent: {recent(db, portal, args.days):,} permits stored or updated")
     else:

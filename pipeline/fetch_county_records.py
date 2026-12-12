@@ -15,7 +15,8 @@ Three tables, all in the private store:
   parcel_assessments   land / building / exempt / total by tax-list year
   parcel_owners        owner name, mailing address, mortgage account and bank code, by year: private,
                        for analysis and for verifying owners; never exported to a public page
-Each run replaces the town's rows with the latest export.
+Each run brings the town's rows up to date with the latest export, writing only the rows that
+changed; county_loads keeps when each town was last loaded and the export's "data as of" date.
 """
 import argparse
 import csv
@@ -32,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from portals.http import PoliteSession  # noqa: E402
 from portals.models import make_pin, pin_part  # noqa: E402
 from portals.registry import TOWNS  # noqa: E402
-from store import connect, lock_down  # noqa: E402
+from store import connect, lock_down, upsert_changed  # noqa: E402
 
 BASE = "https://taxrecords-nj.com/pub"
 COUNTY_USER = {"09": "ctb09"}   # Hudson; the search is per county tax board
@@ -60,8 +61,11 @@ CREATE TABLE IF NOT EXISTS parcel_owners (
   mailing_city_state_zip TEXT, mortgage_account TEXT, bank_code TEXT,
   PRIMARY KEY (county_district, pin, record_type, year)
 );
+CREATE TABLE IF NOT EXISTS county_loads (
+  county_district TEXT PRIMARY KEY, data_as_of TEXT, fetched_at TEXT
+);
 """
-TABLES = ("parcels", "parcel_assessments", "parcel_owners")
+TABLES = ("parcels", "parcel_assessments", "parcel_owners", "county_loads")
 
 # export columns, by position (the header repeats names: four Sp Tax Cd, four history blocks)
 COL = {"district": 0, "block": 1, "lot": 2, "qual": 3, "location": 4, "class": 5, "owner": 6, "mail": 7,
@@ -178,15 +182,32 @@ def download(cd, session):
     return z.content, as_of_iso, int(found.group(1).replace(",", "")) if found else None
 
 
-def insert(db, table, rows):
-    if not rows:
-        return
-    cols = list(rows[0])
-    db.executemany(f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({','.join('?' * len(cols))})",
-                   [tuple(r[c] for c in cols) for r in rows])
+KEYS = {"parcels": ("county_district", "pin", "record_type"),
+        "parcel_assessments": ("county_district", "pin", "record_type", "year"),
+        "parcel_owners": ("county_district", "pin", "record_type", "year")}
+STAMPS = ("data_as_of", "fetched_at")   # change on every load; not a reason to rewrite a row
+
+
+def sync(db, table, cd, rows):
+    """Make the town's rows in `table` match `rows`: write new and changed rows, delete the ones the export
+    no longer has, and leave the rest alone. Returns (written, removed).
+
+    Deleting and re-inserting the whole town, as this used to, rewrote every row each month; Postgres
+    keeps the old copies until vacuum, and a run that failed partway left its new copies behind too.
+    That doubled these tables and filled the Neon Free plan's 1 GB."""
+    key = KEYS[table]
+    written = upsert_changed(db, table, key, rows, ignore=STAMPS)
+    have = set(db.execute(f"SELECT {', '.join(key[1:])} FROM {table} WHERE county_district=?", (cd,)).fetchall())
+    gone = have - {tuple(r[k] for k in key[1:]) for r in rows}
+    if gone:
+        db.executemany(f"DELETE FROM {table} WHERE county_district=? AND "
+                       + " AND ".join(f"{k}=?" for k in key[1:]), [(cd, *g) for g in gone])
+    return written, len(gone)
 
 
 def load(db, cd, rows, data_as_of, fetched_at):
+    """Bring the town's three tables up to date with an export, in one transaction.
+    Returns (parcel records, assessment rows, owner rows, rows written, rows removed)."""
     parcels, assessments, owners = {}, [], {}
     for p, a, o in parse_rows(rows, data_as_of, fetched_at):
         parcels[(p["pin"], p["record_type"])] = p    # keep the last if a record repeats
@@ -194,14 +215,20 @@ def load(db, cd, rows, data_as_of, fetched_at):
         for x in o:
             owners[(x["pin"], x["record_type"], x["year"])] = x
     assessments = list({(a["pin"], a["record_type"], a["year"]): a for a in assessments}.values())
+    if not parcels:
+        raise SystemExit(f"{cd}: the export has no parcel records; keeping the stored ones")
     db.schema_lock()
-    for t in TABLES:
-        db.execute(f"DELETE FROM {t} WHERE county_district=?", (cd,))
-    insert(db, "parcels", list(parcels.values()))
-    insert(db, "parcel_assessments", assessments)
-    insert(db, "parcel_owners", list(owners.values()))
+    written = removed = 0
+    for table, recs in (("parcels", list(parcels.values())), ("parcel_assessments", assessments),
+                        ("parcel_owners", list(owners.values()))):
+        w, r = sync(db, table, cd, recs)
+        written, removed = written + w, removed + r
+    # when the town's data was last loaded, kept once here rather than rewritten on every row
+    db.execute("""INSERT INTO county_loads VALUES (?,?,?)
+                  ON CONFLICT (county_district) DO UPDATE SET data_as_of = excluded.data_as_of,
+                  fetched_at = excluded.fetched_at""", (cd, data_as_of, fetched_at))
     db.commit()
-    return len(parcels), len(assessments), len(owners)
+    return len(parcels), len(assessments), len(owners), written, removed
 
 
 def open_db(target):
@@ -230,9 +257,10 @@ def main(argv=None):
             content, as_of, expected = Path(args.source).read_bytes(), None, None
         else:
             content, as_of, expected = download(cd, session)
-        n_p, n_a, n_o = load(db, cd, read_export(content), as_of, fetched_at)
+        n_p, n_a, n_o, written, removed = load(db, cd, read_export(content), as_of, fetched_at)
         print(f"{TOWNS[town]['name']}: {n_p:,} parcel records, {n_a:,} assessment rows, {n_o:,} owner rows"
-              + (f" (search reported {expected:,} records)" if expected else "") + (f", data as of {as_of}" if as_of else ""))
+              + (f" (search reported {expected:,} records)" if expected else "") + (f", data as of {as_of}" if as_of else "")
+              + f"; {written:,} rows new or changed, {removed:,} removed")
 
 
 if __name__ == "__main__":
