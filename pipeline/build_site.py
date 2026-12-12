@@ -43,7 +43,7 @@ TREND_YEARS = 5                       # the map's longer view: tax in LAST_YEAR 
 RENOVATION_YEARS = 5
 APPEALS_SINCE = 2022
 SHOW_NEIGHBORS = 10
-PERMITS_SINCE = 2015                  # permits older than this aren't shown
+PERMITS_SINCE = FP.SINCE_YEAR         # permits older than this aren't shown (or stored)
 SHOW_PERMITS = 25
 PERMIT_LOOKBACK = 6                   # years of major work the tax outlook considers
 SITE_SCHEMA = "site"
@@ -276,7 +276,10 @@ def build(db, cd, positions, today=None):
             if e and not charges.get(pin) and any(y < e for y in tax.get(pin, {})):
                 p.extra["ended"] = None
     permits = load_permits(db, cd)
-    data_as_of = db.execute("SELECT MAX(data_as_of) FROM parcels WHERE county_district=?", (cd,)).fetchone()[0]
+    # county_loads holds the latest export's date; parcels.data_as_of only changes on rows that changed
+    data_as_of = (table_exists(db, "county_loads") and (db.execute(
+        "SELECT data_as_of FROM county_loads WHERE county_district=?", (cd,)).fetchone() or [None])[0]) \
+        or db.execute("SELECT MAX(data_as_of) FROM parcels WHERE county_district=?", (cd,)).fetchone()[0]
     # end the read transaction: the build below takes minutes, and Postgres drops a connection
     # that sits idle inside a transaction (idle_in_transaction_session_timeout)
     db.commit()

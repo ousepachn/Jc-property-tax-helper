@@ -116,6 +116,23 @@ def connect(target):
     return Db(sqlite3.connect(path), "sqlite")
 
 
+def upsert_changed(db, table, key, rows, ignore=()):
+    """Insert `rows` (dicts with the same keys) into `table`, updating an existing row only when one of its
+    columns differs, other than those in `ignore` (fetch timestamps). Returns the number of rows written.
+
+    Postgres keeps the old copy of every row it rewrites until vacuum, so rewriting rows that haven't
+    changed takes space for nothing; on the Neon Free plan's 1 GB that filled the database."""
+    if not rows:
+        return 0
+    cols = list(rows[0])
+    update = [c for c in cols if c not in key]
+    changed = " OR ".join(f"{table}.{c} IS DISTINCT FROM excluded.{c}" for c in update if c not in ignore)
+    sql = (f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))}) "
+           f"ON CONFLICT ({', '.join(key)}) DO UPDATE SET {', '.join(f'{c} = excluded.{c}' for c in update)} "
+           f"WHERE {changed}")
+    return db.executemany(sql, [tuple(r[c] for c in cols) for r in rows]).rowcount
+
+
 def lock_down(db, tables):
     """Postgres only: keep tables out of reach of Supabase's public API keys.
 

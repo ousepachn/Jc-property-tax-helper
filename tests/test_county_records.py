@@ -71,8 +71,8 @@ def load_sample(target, rows=SAMPLE):
 
 
 def test_parse_and_load_sqlite(tmp_path):
-    db, (n_p, n_a, n_o) = load_sample(tmp_path / "t.sqlite")
-    assert (n_p, n_a, n_o) == (5, 20, 20)
+    db, (n_p, n_a, n_o, written, removed) = load_sample(tmp_path / "t.sqlite")
+    assert (n_p, n_a, n_o, written, removed) == (5, 20, 20, 45, 0)
     c = sqlite3.connect(tmp_path / "t.sqlite")
     p = dict(zip([d[0] for d in c.execute("SELECT * FROM parcels WHERE pin='0906_9901_1'").description],
                  c.execute("SELECT * FROM parcels WHERE pin='0906_9901_1'").fetchone()))
@@ -95,8 +95,52 @@ def test_parse_and_load_sqlite(tmp_path):
 def test_reload_replaces_the_town(tmp_path):
     load_sample(tmp_path / "t.sqlite")
     db, n = load_sample(tmp_path / "t.sqlite", SAMPLE[:2])
-    assert n[0] == 2
+    assert n[0] == 2 and n[4] == 3 + 12 + 12                       # the three parcels gone, with their rows
     assert sqlite3.connect(tmp_path / "t.sqlite").execute("SELECT COUNT(*) FROM parcel_owners").fetchone()[0] == 8
+
+
+def reload(db, rows=SAMPLE, as_of="2026-11-01", fetched="2026-11-25T00:00:00+00:00"):
+    return fcr.load(db, "0906", fcr.read_export(export_zip(rows)), as_of, fetched)
+
+
+def check_reload_writes_only_changes(db, query):
+    """Shared by the SQLite and Postgres tests: `query(sql)` returns rows from the store."""
+    # a new export date and fetch time alone change nothing: no row is rewritten
+    assert reload(db)[3:] == (0, 0)
+    assert query("SELECT data_as_of, fetched_at FROM county_loads WHERE county_district='0906'") == [
+        ("2026-11-01", "2026-11-25T00:00:00+00:00")]
+    assert query("SELECT DISTINCT data_as_of FROM parcels") == [("2026-10-01",)]   # rows keep their own
+    # one parcel's sale changes: that parcel row alone is written
+    changed = [row("9901", "1", "", "2", "3700", 950000, sale=("2026-10-15", "1", "3"))] + SAMPLE[1:]
+    assert reload(db, changed)[3:] == (1, 0)
+    assert query("SELECT sale_date FROM parcels WHERE pin='0906_9901_1'") == [("2026-10-15",)]
+
+
+def test_reload_writes_only_changes_sqlite(tmp_path):
+    db, _ = load_sample(tmp_path / "t.sqlite")
+    check_reload_writes_only_changes(db, lambda sql: db.execute(sql).fetchall())
+
+
+def test_reload_writes_only_changes_postgres():
+    pg = os.environ.get("TEST_DATABASE_URL")
+    if not pg:
+        pytest.skip("set TEST_DATABASE_URL to run Postgres tests")
+    import psycopg
+    with psycopg.connect(pg, autocommit=True) as c:
+        c.execute("DROP SCHEMA IF EXISTS portal CASCADE")
+    db, _ = load_sample(pg)
+    with psycopg.connect(pg, autocommit=True) as c:
+        versions = c.execute("SELECT pin, year, xmin::text FROM portal.parcel_owners ORDER BY 1, 2").fetchall()
+        check_reload_writes_only_changes(db, lambda sql: c.execute(sql.replace("FROM ", "FROM portal.")).fetchall())
+        # unchanged rows were never rewritten: same row versions, so no space used
+        assert c.execute("SELECT pin, year, xmin::text FROM portal.parcel_owners ORDER BY 1, 2").fetchall() == versions
+
+
+def test_empty_export_keeps_the_stored_rows(tmp_path):
+    db, _ = load_sample(tmp_path / "t.sqlite")
+    with pytest.raises(SystemExit, match="no parcel records"):
+        reload(db, [])
+    assert db.execute("SELECT COUNT(*) FROM parcels").fetchone()[0] == 5
 
 
 def test_layout_change_is_refused():

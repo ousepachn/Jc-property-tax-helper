@@ -91,6 +91,30 @@ def test_recent_stops_after_the_window(tmp_path):
     assert F.recent(db, portal, days=45, today=date(2026, 10, 27)) == 2 and portal.calls == [1, 2]
 
 
+def test_permits_before_2015_are_not_kept(tmp_path):
+    path, _ = make_store(tmp_path)
+    db = F.open_db(path)
+    old = permit("O-1", "0906_100_2", "Complete Demolition", "2014-12-31")
+    applied = {**permit("O-2", "0906_100_2", "Complete Demolition", None), "apply_date": "2016-03-01"}
+    assert F.upsert(db, [old, applied, permit("O-3", "0906_100_2", "Complete Demolition", "2015-01-01")],
+                    "2026-12-01T00:00:00+00:00") == 2
+    assert [r[0] for r in db.execute("SELECT permit_no FROM permits ORDER BY 1")] == ["O-2", "O-3"]
+    # ones stored by earlier versions are removed
+    db.execute("INSERT INTO permits (county_district, permit_no, issue_date) VALUES ('0906', 'O-0', '2009-06-01')")
+    assert F.drop_old(db) == 1 and F.drop_old(db) == 0
+
+
+def test_refetching_a_permit_rewrites_it_only_when_it_changed(tmp_path):
+    path, _ = make_store(tmp_path)
+    db = F.open_db(path)
+    p = permit("R-1", "0906_100_2", "Complete Demolition", "2026-01-01")
+    F.upsert(db, [p], "2026-12-01T00:00:00+00:00")
+    F.upsert(db, [p], "2026-12-02T00:00:00+00:00")                     # same permit, new fetch time
+    assert db.execute("SELECT fetched_at FROM permits").fetchone()[0] == "2026-12-01T00:00:00+00:00"
+    F.upsert(db, [{**p, "status": "Finaled"}], "2026-12-03T00:00:00+00:00")
+    assert db.execute("SELECT status, fetched_at FROM permits").fetchone() == ("Finaled", "2026-12-03T00:00:00+00:00")
+
+
 def test_site_build_permits_outlook_and_appeal(tmp_path):
     path, parcels = make_store(tmp_path, with_bills=True)
     db = F.open_db(path)
